@@ -17,6 +17,7 @@ import { projectIdIn } from '../project/resolve';
 import { EXTERNAL_CONTENT_NOTICE, presentResponse } from '../shared/response';
 import { parseApproveApps } from './approval';
 import { prepareDrive } from './drive';
+import { parseTaskMarker } from './geminiTask';
 import { parseRepo, repoPromptBlock } from './repo';
 import { type AskInput, attachmentPreamble, attachTimeoutMs, runAsk } from './run';
 import {
@@ -159,6 +160,12 @@ async function prepare(fg: ForegroundContext, argv: ParsedArgs): Promise<AskInpu
   });
 
   const target = await targetConversation(fg, argv, site);
+  const expectMarker = parseTaskMarker(argv.options['expect-marker'], {
+    site,
+    mode,
+    tempChat,
+    conversationId: target.conversationId,
+  });
   const finalGemId = gemId ?? target.gemId;
   const finalNotebook = notebook ?? target.notebook;
 
@@ -193,6 +200,7 @@ async function prepare(fg: ForegroundContext, argv: ParsedArgs): Promise<AskInpu
     ...(thinking === undefined ? {} : { thinking }),
     ...(tools === undefined ? {} : { tools }),
     ...(mode === undefined ? {} : { mode }),
+    ...(expectMarker === undefined ? {} : { expectMarker }),
     ...(tempChat ? { tempChat: true } : {}),
     ...(finalGemId === undefined ? {} : { gemId: finalGemId }),
     ...(finalNotebook === undefined ? {} : { notebook: finalNotebook }),

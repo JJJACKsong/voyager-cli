@@ -42,6 +42,11 @@ export const ASK_MULTI_SITE_OPTIONS: Readonly<Record<string, OptionDef>> = {
     summary:
       'conversation mode: chat or task (new Gemini chats default to chat; --mode task opts into Task mode)',
   },
+  'expect-marker': {
+    type: 'string',
+    summary:
+      'Gemini Task or Task continuation: require a unique literal in the stable final reply (arrange it in your prompt)',
+  },
   temp: {
     type: 'boolean',
     summary: 'open a temporary chat (Gemini; chat mode only, incompatible with --mode task)',
@@ -112,7 +117,13 @@ function hasFlowFlags(argv: ParsedArgs): boolean {
 
 function hasGeminiFlags(argv: ParsedArgs): boolean {
   const o = argv.options;
-  return o.gem !== undefined || o.tool !== undefined || o.thinking !== undefined || o.temp === true;
+  return (
+    o.gem !== undefined ||
+    o.tool !== undefined ||
+    o.thinking !== undefined ||
+    o.temp === true ||
+    o['expect-marker'] !== undefined
+  );
 }
 
 export function resolveAskSite(argv: ParsedArgs): BridgeSite {

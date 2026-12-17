@@ -10,12 +10,14 @@ import {
 } from '@voyager-crew/bridge-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { GeminiVerification } from '../plugins/ask/geminiVerification';
 import { askPlugin, type AskInput } from '../plugins/ask/index';
 import { presentResponse } from '../plugins/shared/response';
 import { parse, WAIT_OPTIONS } from '../src/cli/args';
 import type { JobDetail } from '../src/jobs/jobStore';
 import type { ForegroundContext } from '../src/plugins/api';
-import { FakeExtension, pairFake } from './helpers/fakeExtension';
+import { sha256Hex } from '../src/util/hash';
+import { FakeExtension, OpError, pairFake } from './helpers/fakeExtension';
 import { createMultiSiteHandlers, defaultMultiSites } from './helpers/multiSiteFake';
 import { data, startTestServer, until, type TestServer } from './helpers/server';
 
@@ -222,8 +224,23 @@ describe('Gemini mode selection and reporting', () => {
     expect(presentResponse(job).notes.some((line) => line.startsWith('warning:'))).toBe(false);
   });
 
-  it('keeps existing Gemini conversation mode without emitting a warning', async () => {
-    const { t } = await setupMultiSite();
+  it.each([
+    ['chat', { modeSwitcherPresent: true }, 'chat'],
+    ['chat', {}, 'unknown'],
+    ['chat', { modeSwitcherPresent: false }, 'unknown'],
+    ['task', {}, 'task'],
+  ] as const)('reports existing Gemini %s with %j as %s', async (mode, evidence, observed) => {
+    const { t, fake } = await setupMultiSite();
+    const open = fake.handlers['conversation.open']!;
+    fake.handlers['conversation.open'] = async (...args) => {
+      const opened = (await open(...args)) as { ready: object };
+      return { ...opened, ready: { ...opened.ready, mode, evidence } };
+    };
+    fake.handlers['composer.send'] = () => ({
+      conversationId: 'existing-1',
+      userTurnKey: 'second:user',
+      url: 'https://gemini.google.com/app/existing-1',
+    });
     const job = await submitAndFinish(
       t,
       'ask',
@@ -232,8 +249,11 @@ describe('Gemini mode selection and reporting', () => {
     );
 
     expect(job.status).toBe('succeeded');
-    expect(job.result?.mode).toEqual({
-      observed: 'chat',
+    expect(job.result?.mode).toEqual({ observed });
+    expect(fake.tasks.filter((t) => t.op === 'conversation.ready')).toHaveLength(0);
+    expect(fake.tasks.find((t) => t.op === 'turns.read')?.params).toEqual({
+      conversationId: 'existing-1',
+      assistantTurnKey: 'a-1',
     });
     expect(presentResponse(job).notes.some((line) => line.startsWith('warning:'))).toBe(false);
   });
@@ -246,4 +266,237 @@ describe('Gemini mode selection and reporting', () => {
     expect(job.result).not.toHaveProperty('mode');
     expect(presentResponse(job).notes.some((line) => line.startsWith('warning:'))).toBe(false);
   });
+});
+
+vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => undefined) }));
+
+const taskInput = { site: 'gemini', mode: 'task', prompt: 'Plan', keepTab: false };
+const missingSwitch = () =>
+  new OpError('mode-unavailable', 'Gemini task mode switch was not found.', {
+    mode: 'chat',
+    target: 'task',
+  });
+
+describe('Gemini Task hydration and multi-message replies', () => {
+  it('rechecks a missing switch on the same tab before a single send', async () => {
+    const { t, fake } = await setupMultiSite();
+    const ready = fake.handlers['conversation.ready']!;
+    let attempts = 0;
+    fake.handlers['conversation.ready'] = (...args) => {
+      if (++attempts === 1) throw missingSwitch();
+      return ready(...args);
+    };
+    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    expect(job.status).toBe('succeeded');
+    expect(fake.tasks.map((t) => t.op)).toEqual([
+      'conversation.open',
+      'conversation.ready',
+      'conversation.ready',
+      'composer.send',
+      'turns.waitReply',
+      'turns.read',
+      'conversation.close',
+    ]);
+  });
+
+  it.each(['missing', 'not-confirmed', 'wrong-mode'])('does not send if %s', async (reason) => {
+    const { t, fake } = await setupMultiSite();
+    const ready = fake.handlers['conversation.ready']!;
+    fake.handlers['conversation.ready'] = (_, task, tools) => {
+      if (reason === 'missing') throw missingSwitch();
+      if (reason === 'not-confirmed') throw new OpError('mode-unavailable', 'not confirmed');
+      return ready({ ensureMode: 'chat' }, task, tools);
+    };
+    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    expect(job.error?.code).toBe('mode-unavailable');
+    expect(fake.tasks.filter((t) => t.op === 'conversation.ready')).toHaveLength(
+      reason === 'missing' ? 2 : 1,
+    );
+    expect(fake.tasks.some((t) => t.op === 'composer.send')).toBe(false);
+  });
+
+  const conversationId = 'new-task';
+  const sent = {
+    conversationId,
+    userTurnKey: 'exchange:user',
+    url: 'https://gemini.google.com/app/new-task',
+  };
+  const answer = (turnKey: string, markdown: string) => ({
+    turnKey,
+    markdown,
+    textSha256: sha256Hex(markdown),
+    files: [],
+  });
+  const first = answer('exchange:assistant', 'Starting the agents');
+  const pageTimeout = () =>
+    new OpError('timeout', 'page wait elapsed', {
+      conversationId,
+      phase: 'thinking',
+      textLength: 111,
+    });
+
+  it('opens the sent conversation in the same job and issues fresh passive reads on its new tab', async () => {
+    vi.spyOn(GeminiVerification.prototype, 'due').mockReturnValueOnce(true);
+    const { t, fake } = await setupMultiSite();
+    const open = fake.handlers['conversation.open']!;
+    let tabId = 6;
+    fake.handlers['conversation.open'] = async (...args) => ({
+      ...((await open(...args)) as object),
+      tabId: ++tabId,
+    });
+    fake.handlers['composer.send'] = () => ({ ...sent, userTurnKey: 'gemini-user-0' });
+    fake.handlers['turns.waitReply'] = () => ({
+      assistantTurnKey: first.turnKey,
+      status: 'complete',
+      elapsedMs: 20_000,
+      evidence: {},
+    });
+    const last = answer('final:assistant', 'Final END-123');
+    fake.handlers['turns.read'] = () => (tabId === 7 ? first : last);
+    const job = await submitAndFinish(t, 'ask', 'ask', { ...taskInput, expectMarker: 'END-123' });
+    expect(job.status).toBe('succeeded');
+    expect(job.result?.response).toMatchObject({ markdown: last.markdown });
+    expect(new Set(fake.tasks.map((t) => t.jobId))).toEqual(new Set([job.jobId]));
+    expect(new Set(fake.tasks.map((t) => t.taskId)).size).toBe(fake.tasks.length);
+    expect(fake.tasks.filter((t) => t.op === 'turns.read').map((t) => t.params)).toEqual(
+      Array(4).fill({ conversationId, latest: true }),
+    );
+    expect(fake.tasks.filter((t) => t.op === 'conversation.close').map((t) => t.params)).toEqual([
+      { tabId: 8 },
+      { tabId: 7 },
+    ]);
+    expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
+    expect(fake.protocolErrors).toEqual([]);
+  });
+
+  it('follows a temporary user key through a page timeout and a marker-gated final read', async () => {
+    const { t, fake } = await setupMultiSite();
+    const userTurnKey = 'gemini-user-0';
+    fake.handlers['composer.send'] = () => ({ ...sent, userTurnKey });
+    fake.handlers['turns.waitReply'] = () => {
+      throw pageTimeout();
+    };
+    const last = answer('final:assistant', 'Result: END-TEST-A');
+    fake.handlers['turns.read'] = (p) => {
+      const params = p as { assistantTurnKey?: string; latest?: boolean };
+      if (params.latest) return last;
+      if (params.assistantTurnKey === userTurnKey) return first;
+      throw new OpError('selector-missing');
+    };
+    const input = await prepareAsk([
+      '--site',
+      'gemini',
+      '--mode',
+      'task',
+      '--expect-marker',
+      'END-TEST-A',
+      'Original',
+    ]);
+    const job = await submitAndFinish(t, 'ask', 'ask', input);
+    expect(job.status).toBe('succeeded');
+    expect(job.result?.response).toMatchObject({ markdown: last.markdown });
+    expect(job.checkpoints.read).toMatchObject({ assistantTurnKey: last.turnKey });
+    expect(fake.tasks.filter((t) => t.op === 'composer.send').map((t) => t.params)).toEqual([
+      { text: 'Original' },
+    ]);
+    expect(fake.protocolErrors).toEqual([]);
+  });
+
+  it('rechecks even a completed first message when the last reply advances', async () => {
+    const { t, fake } = await setupMultiSite();
+    fake.handlers['composer.send'] = () => sent;
+    fake.handlers['turns.waitReply'] = () => ({
+      assistantTurnKey: first.turnKey,
+      status: 'complete',
+      elapsedMs: 50,
+      evidence: {},
+    });
+    let latest = 0;
+    fake.handlers['turns.read'] = (p) => {
+      if (!(p as { latest?: boolean }).latest || ++latest === 1) return first;
+      return answer('final:assistant', 'Finished');
+    };
+    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    expect(job.status).toBe('succeeded');
+    expect(job.checkpoints.read).toMatchObject({ assistantTurnKey: 'final:assistant' });
+    expect(job.result?.response).toMatchObject({ markdown: 'Finished' });
+    expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
+  });
+
+  it('does not fall back to the last message of an existing Task on timeout', async () => {
+    const { t, fake } = await setupMultiSite();
+    const open = fake.handlers['conversation.open']!;
+    fake.handlers['conversation.open'] = async (...args) => {
+      const opened = (await open(...args)) as { ready: object };
+      return { ...opened, ready: { ...opened.ready, mode: 'task' } };
+    };
+    fake.handlers['composer.send'] = () => sent;
+    fake.handlers['turns.waitReply'] = () => {
+      throw pageTimeout();
+    };
+    const job = await submitAndFinish(t, 'ask', 'ask', { ...taskInput, conversationId });
+    expect(job.error?.code).toBe('timeout');
+    expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
+    expect(fake.tasks.some((t) => t.op === 'turns.read')).toBe(false);
+  });
+
+  it('waits past progress, active generation and changing latest text, then saves the stable last reply', async () => {
+    const { t, fake } = await setupMultiSite();
+    fake.handlers['composer.send'] = () => sent;
+    let waits = 0;
+    fake.handlers['turns.waitReply'] = () => {
+      if (++waits > 4) throw new OpError('reply-failed');
+      throw pageTimeout();
+    };
+    let latest = 0;
+    fake.handlers['turns.read'] = (p) => {
+      if ((p as { assistantTurnKey?: string }).assistantTurnKey === first.turnKey) return first;
+      latest++;
+      if (latest === 1) return first;
+      if (latest === 2) throw new OpError('unverified', 'busy', { reason: 'still-generating' });
+      if (latest === 3) return answer('last:assistant', 'Working');
+      return answer('last:assistant', 'Finished');
+    };
+    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    expect(job.status).toBe('succeeded');
+    expect(job.result?.response).toMatchObject({ markdown: 'Finished' });
+    expect(job.checkpoints.read).toMatchObject({ assistantTurnKey: 'last:assistant' });
+    expect(latest).toBe(7);
+    expect(waits).toBe(4);
+    for (const task of fake.tasks.filter((t) => t.op === 'turns.waitReply')) {
+      expect(task.params).toMatchObject({
+        conversationId,
+        afterUserTurnKey: sent.userTurnKey,
+        timeoutMs: 60_000,
+      });
+    }
+    expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
+  });
+
+  it.each(['transport', 'route', 'wrong-anchor', 'first-only', 'cancelled'])(
+    'never saves or resends on %s',
+    async (reason) => {
+      const { t, fake } = await setupMultiSite();
+      fake.handlers['composer.send'] = () => sent;
+      let waits = 0;
+      fake.handlers['turns.waitReply'] = () => {
+        if (++waits > 1 || reason === 'transport') throw new OpError('timeout');
+        if (reason === 'cancelled') throw new OpError('cancelled');
+        throw pageTimeout();
+      };
+      fake.handlers['turns.read'] = () => {
+        if (reason === 'route') throw new OpError('unverified', 'another conversation');
+        if (reason === 'first-only') return first;
+        return answer('old:assistant', 'Old');
+      };
+      const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+      expect(job.status).not.toBe('succeeded');
+      expect(job.checkpoints.read).toBeUndefined();
+      expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
+      expect(fake.tasks.some((t) => t.op === 'files.download')).toBe(false);
+      if (reason === 'transport' || reason === 'cancelled') {
+        expect(fake.tasks.some((t) => t.op === 'turns.read')).toBe(false);
+      }
+    },
+  );
 });

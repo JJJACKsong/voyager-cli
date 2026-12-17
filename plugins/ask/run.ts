@@ -27,6 +27,8 @@ import {
   saveResponse,
 } from '../shared/response';
 import { waitReplyApproving } from './approval';
+import { ensureNewTask, parseTaskMarker, taskBaseline, waitForTask } from './geminiTask';
+import { GeminiVerification } from './geminiVerification';
 import { chooseSiteModel, type ModelReport, selectTools } from './model';
 import { checkRepoReach, type RepoTarget } from './repo';
 
@@ -42,6 +44,7 @@ export interface AskInput {
   readonly thinking?: string;
   readonly tools?: readonly string[];
   readonly mode?: 'chat' | 'task';
+  readonly expectMarker?: string;
   readonly tempChat?: boolean;
   readonly gemId?: string;
   /** Resolved notebook/project ref for Gemini/Flow/NotebookLM. */
@@ -145,13 +148,16 @@ function buildGeminiModeReport(
   existing: string | undefined,
   finalReady: ConversationReadyResult,
 ): AskModeReport {
-  if (input.mode !== undefined) {
-    return { requested: input.mode, observed: finalReady.mode };
-  }
-  if (existing !== undefined) {
-    return { observed: finalReady.mode };
-  }
-  return { requested: 'chat', observed: finalReady.mode };
+  // Gemini also reports chat when the segmented control is absent. Existing
+  // conversations often hide it, including those originally created as Tasks.
+  const observed =
+    existing !== undefined &&
+    finalReady.mode === 'chat' &&
+    finalReady.evidence.modeSwitcherPresent !== true
+      ? 'unknown'
+      : finalReady.mode;
+  const requested = input.mode ?? (existing === undefined ? 'chat' : undefined);
+  return requested === undefined ? { observed } : { requested, observed };
 }
 
 async function verifyReady(
@@ -180,14 +186,41 @@ async function verifyReady(
         : `ChatGPT is not in chat mode (${opened.ready.mode})`,
     );
   }
+  // An existing Task may no longer expose the switch. Never try to switch
+  // a marker-gated continuation or claim its mode based on the request.
+  if (site === 'gemini' && input.expectMarker !== undefined && input.conversationId !== undefined) {
+    if (
+      opened.ready.mode === 'work' ||
+      (opened.ready.mode === 'chat' && opened.ready.evidence.modeSwitcherPresent === true)
+    ) {
+      throw failure('mode-unavailable', '--expect-marker requires a Gemini Task conversation.');
+    }
+    return opened.ready;
+  }
   const targetMode =
     input.mode ?? (site === 'gemini' && input.conversationId === undefined ? 'chat' : undefined);
   let finalReady = opened.ready;
   if (targetMode !== undefined && opened.ready.mode !== targetMode) {
-    finalReady = await ctx.ops.call('conversation.ready', {
-      ensureMode: targetMode,
-      ...(input.tempChat === true ? { tempChat: true } : {}),
-    });
+    finalReady =
+      site === 'gemini' &&
+      targetMode === 'task' &&
+      input.conversationId === undefined &&
+      opened.ready.conversationId === null
+        ? await ensureNewTask(ctx)
+        : await ctx.ops.call('conversation.ready', {
+            ensureMode: targetMode,
+            ...(site === 'gemini' && input.conversationId !== undefined
+              ? { expect: { conversationId: input.conversationId } }
+              : {}),
+            ...(input.tempChat === true ? { tempChat: true } : {}),
+          });
+  }
+  if (
+    site === 'gemini' &&
+    targetMode === 'task' &&
+    (!finalReady.loggedIn || finalReady.mode !== 'task')
+  ) {
+    throw failure('mode-unavailable', 'Gemini did not confirm task mode before sending.');
   }
   if (finalReady.mode === 'work') {
     throw failure('mode-unavailable', `${SITE_LABELS[site]} is in work mode`);
@@ -198,6 +231,7 @@ async function verifyReady(
 export async function runAsk(ctx: JobContext, input: AskInput): Promise<JobResult> {
   const startedAt = Date.now();
   const site: BridgeSite = input.site ?? 'chatgpt';
+  parseTaskMarker(input.expectMarker, input);
   if (site === 'gemini' && input.tempChat === true && input.mode === 'task') {
     throw failure('mode-unavailable', 'Gemini Temporary Chat does not support task mode.');
   }
@@ -243,18 +277,26 @@ export async function runAsk(ctx: JobContext, input: AskInput): Promise<JobResul
       );
       await ctx.checkpoint('project', { projectId: created.projectId, url: created.url });
     }
-    const result = await askInTab(ctx, input, {
-      site,
-      startedAt,
-      blobs,
-      attachments,
-      existing,
-      opened,
-      finalReady,
-      modeReport,
-    });
-    if (input.repo !== undefined) checkRepoReach(input.repo, result);
-    return result;
+    const verification =
+      input.expectMarker === undefined ? undefined : new GeminiVerification(ctx, opened.tabId);
+    try {
+      const result = await askInTab(ctx, input, {
+        site,
+        startedAt,
+        blobs,
+        attachments,
+        existing,
+        opened,
+        finalReady,
+        modeReport,
+        verification,
+      });
+      if (input.repo !== undefined) checkRepoReach(input.repo, result);
+      return result;
+    } finally {
+      // --keep-tab refers to the original tab, never temporary verification tabs.
+      await verification?.close();
+    }
   });
 }
 
@@ -270,6 +312,7 @@ async function askInTab(
     opened,
     finalReady,
     modeReport,
+    verification,
   }: {
     readonly site: BridgeSite;
     readonly startedAt: number;
@@ -279,8 +322,10 @@ async function askInTab(
     readonly opened: ConversationOpenResult;
     readonly finalReady: ConversationReadyResult;
     readonly modeReport: AskModeReport | undefined;
+    readonly verification?: GeminiVerification;
   },
 ): Promise<JobResult> {
+  const baseline = await taskBaseline(ctx, input, finalReady);
   const { model, tools, sent } = await ctx.ops.exclusive(async () => {
     const chosen: ModelReport = await chooseSiteModel(ctx, {
       site,
@@ -326,17 +371,38 @@ async function askInTab(
     tabId: opened.tabId,
   });
 
-  const reply = await waitReplyApproving(
-    ctx,
-    { conversationId: sent.conversationId, afterUserTurnKey: sent.userTurnKey, url: sent.url },
-    input.approveApps,
-    input.autoConfirmResearch === true,
-  );
+  const freshTask =
+    site === 'gemini' &&
+    finalReady.mode === 'task' &&
+    existing === undefined &&
+    opened.ready.conversationId === null &&
+    finalReady.conversationId === null &&
+    input.project === undefined &&
+    input.notebook === undefined &&
+    !input.autoConfirmResearch &&
+    sent.conversationId !== 'gemini-temp' &&
+    (sent.userTurnKey === 'gemini-user-0' || /^[^:]+:user$/.test(sent.userTurnKey));
+  const reply =
+    freshTask || input.expectMarker !== undefined
+      ? await waitForTask(ctx, sent, input, baseline, verification)
+      : await waitReplyApproving(
+          ctx,
+          {
+            conversationId: sent.conversationId,
+            afterUserTurnKey: sent.userTurnKey,
+            url: sent.url,
+          },
+          input.approveApps,
+          input.autoConfirmResearch === true,
+        );
   const repliedAt = Date.now();
-  const read = await ctx.ops.call('turns.read', {
-    conversationId: sent.conversationId,
-    assistantTurnKey: reply.assistantTurnKey,
-  });
+  const read =
+    'read' in reply
+      ? reply.read
+      : await ctx.ops.call('turns.read', {
+          conversationId: sent.conversationId,
+          assistantTurnKey: reply.assistantTurnKey,
+        });
   requireReplyContent(read, sent.conversationId, true);
 
   const saved = await saveResponse(ctx, read, {
