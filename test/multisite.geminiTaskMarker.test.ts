@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { askPlugin } from '../plugins/ask/index';
 import { runAsk, type AskInput } from '../plugins/ask/run';
+import { sitesPlugin } from '../plugins/sites/index';
 import { parse, WAIT_OPTIONS } from '../src/cli/args';
 import type { JobContext, ForegroundContext } from '../src/plugins/api';
 import { failure } from '../src/util/errors';
@@ -19,8 +19,8 @@ const foreground: ForegroundContext = {
   note: () => {},
   lastConversation: async () => undefined,
 };
-function prepare(...args: string[]) {
-  const def = askPlugin.commands.ask;
+async function prepare(...args: string[]) {
+  const def = sitesPlugin.commands.gemini;
   return def.prepare(foreground, parse([...args, 'original'], { ...WAIT_OPTIONS, ...def.options }));
 }
 
@@ -52,6 +52,7 @@ async function scenario(
   {
     userTurnKey = 'gemini-user-0',
     existing = false,
+    ephemeral = false,
     waitKey = first.turnKey,
     visible = false,
   } = {},
@@ -70,7 +71,7 @@ async function scenario(
           evidence: { modeSwitcherPresent: visible },
         },
       };
-    if (op === 'composer.send') return { conversationId, url, userTurnKey };
+    if (op === 'composer.send') return { conversationId, url, userTurnKey, ephemeral };
     if (op === 'turns.waitReply') {
       expect(params.afterUserTurnKey).toBe(userTurnKey);
       return { assistantTurnKey: waitKey, status: 'complete', elapsedMs: 10, evidence: {} };
@@ -126,6 +127,16 @@ describe('Gemini Task turn identity', () => {
 });
 
 describe('explicit Gemini Task final marker', () => {
+  it('never reopens an ephemeral ID for marker verification', async () => {
+    const s = await scenario([], { ephemeral: true });
+    await expect(s.run({ ...task, expectMarker: marker })).rejects.toMatchObject({
+      code: 'unverified',
+    });
+    expect(s.ops('composer.send')).toHaveLength(1);
+    expect(s.ops('conversation.open')).toHaveLength(1);
+    expect(s.ops('turns.waitReply')).toHaveLength(0);
+  });
+
   it('fails closed if a supposedly new marked Task has a later user index', async () => {
     const s = await scenario([final, final, final], { userTurnKey: 'gemini-user-1' });
     await expect(s.run({ ...task, expectMarker: marker })).rejects.toMatchObject({
@@ -202,11 +213,15 @@ describe('explicit Gemini Task final marker', () => {
   it.each([
     ['--site', 'chatgpt'],
     ['--site', 'gemini'],
+    ['--mode', 'chat'],
     ['--site', 'flow', '--mode', 'task'],
     ['--chat', url, '--mode', 'chat'],
     ['--mode', 'task', '--temp'],
   ])('rejects incompatible flags %s %s', async (...args) => {
     await expect(prepare(...args, '--expect-marker', marker)).rejects.toThrow();
+  });
+  it('requires Task mode for a new conversation', async () => {
+    await expect(prepare('--expect-marker', marker)).rejects.toMatchObject({ code: 'bad-request' });
   });
   it('rejects a blank marker', async () => {
     await expect(prepare('--mode', 'task', '--expect-marker', '  ')).rejects.toThrow();

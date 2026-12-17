@@ -123,6 +123,8 @@ export async function waitForTask(
 ) {
   const { conversationId, userTurnKey } = sent;
   const marker = input.expectMarker;
+  // The bridge may report a placeholder ID. Never reopen it as a real chat.
+  if (sent.ephemeral === true) throw uncertain(conversationId);
   if (input.conversationId !== undefined) {
     if (input.conversationId !== conversationId || !baseline || !marker) {
       throw uncertain(conversationId);

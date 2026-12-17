@@ -13,6 +13,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GeminiVerification } from '../plugins/ask/geminiVerification';
 import { askPlugin, type AskInput } from '../plugins/ask/index';
 import { presentResponse } from '../plugins/shared/response';
+import { sitesPlugin } from '../plugins/sites/index';
 import { parse, WAIT_OPTIONS } from '../src/cli/args';
 import type { JobDetail } from '../src/jobs/jobStore';
 import type { ForegroundContext } from '../src/plugins/api';
@@ -39,6 +40,11 @@ function fg(): ForegroundContext {
     note: () => {},
     lastConversation: async () => undefined,
   };
+}
+
+function prepareGemini(argv: string[]): Promise<AskInput> {
+  const def = sitesPlugin.commands.gemini;
+  return def.prepare(fg(), parse(argv, { ...WAIT_OPTIONS, ...def.options }));
 }
 
 function prepareAsk(argv: string[]): Promise<AskInput> {
@@ -80,14 +86,8 @@ async function submitAndFinish(
 describe('Gemini mode selection and reporting', () => {
   it('defaults new Gemini asks to chat mode with clean mode reporting and no warning', async () => {
     const { t, fake } = await setupMultiSite();
-    const input = await prepareAsk([
-      '--site',
-      'gemini',
-      '--model',
-      '4-hydrogen',
-      'Explain a concept',
-    ]);
-    const job = await submitAndFinish(t, 'ask', 'ask', input);
+    const input = await prepareGemini(['--model', '4-hydrogen', 'Explain a concept']);
+    const job = await submitAndFinish(t, 'sites', 'gemini', input);
 
     expect(job.status).toBe('succeeded');
     expect(job.result?.mode).toEqual({
@@ -118,9 +118,9 @@ describe('Gemini mode selection and reporting', () => {
 
     const job = await submitAndFinish(
       t,
-      'ask',
-      'ask',
-      await prepareAsk(['--site', 'gemini', 'Default chat ask']),
+      'sites',
+      'gemini',
+      await prepareGemini(['Default chat ask']),
     );
 
     expect(job.status).toBe('succeeded');
@@ -137,17 +137,9 @@ describe('Gemini mode selection and reporting', () => {
     const { t, fake } = await setupMultiSite();
     const job = await submitAndFinish(
       t,
-      'ask',
-      'ask',
-      await prepareAsk([
-        '--site',
-        'gemini',
-        '--model',
-        '4-hydrogen',
-        '--mode',
-        'task',
-        'Plan a refactor',
-      ]),
+      'sites',
+      'gemini',
+      await prepareGemini(['--model', '4-hydrogen', '--mode', 'task', 'Plan a refactor']),
     );
 
     expect(job.status).toBe('succeeded');
@@ -168,9 +160,9 @@ describe('Gemini mode selection and reporting', () => {
     const { t, fake } = await setupMultiSite();
     const job = await submitAndFinish(
       t,
-      'ask',
-      'ask',
-      await prepareAsk(['--site', 'gemini', '--temp', 'Quick private question']),
+      'sites',
+      'gemini',
+      await prepareGemini(['--temp', 'Quick private question']),
     );
 
     expect(job.status).toBe('succeeded');
@@ -183,15 +175,13 @@ describe('Gemini mode selection and reporting', () => {
   });
 
   it('fails fast with mode-unavailable when --mode task and --temp are combined on Gemini', async () => {
-    await expect(
-      prepareAsk(['--site', 'gemini', '--temp', '--mode', 'task', 'hi']),
-    ).rejects.toMatchObject({
+    await expect(prepareGemini(['--temp', '--mode', 'task', 'hi'])).rejects.toMatchObject({
       code: 'mode-unavailable',
       message: 'Gemini Temporary Chat does not support task mode.',
     });
 
     const { t, fake } = await setupMultiSite();
-    const job = await submitAndFinish(t, 'ask', 'ask', {
+    const job = await submitAndFinish(t, 'sites', 'gemini', {
       site: 'gemini',
       tempChat: true,
       mode: 'task',
@@ -210,9 +200,9 @@ describe('Gemini mode selection and reporting', () => {
     const { t, fake } = await setupMultiSite();
     const job = await submitAndFinish(
       t,
-      'ask',
-      'ask',
-      await prepareAsk(['--site', 'gemini', '--mode', 'chat', 'Casual chat']),
+      'sites',
+      'gemini',
+      await prepareGemini(['--mode', 'chat', 'Casual chat']),
     );
 
     expect(job.status).toBe('succeeded');
@@ -243,9 +233,9 @@ describe('Gemini mode selection and reporting', () => {
     });
     const job = await submitAndFinish(
       t,
-      'ask',
-      'ask',
-      await prepareAsk(['--chat', 'https://gemini.google.com/app/existing-1', 'Follow up']),
+      'sites',
+      'gemini',
+      await prepareGemini(['--chat', 'https://gemini.google.com/app/existing-1', 'Follow up']),
     );
 
     expect(job.status).toBe('succeeded');
@@ -286,7 +276,7 @@ describe('Gemini Task hydration and multi-message replies', () => {
       if (++attempts === 1) throw missingSwitch();
       return ready(...args);
     };
-    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    const job = await submitAndFinish(t, 'sites', 'gemini', taskInput);
     expect(job.status).toBe('succeeded');
     expect(fake.tasks.map((t) => t.op)).toEqual([
       'conversation.open',
@@ -307,7 +297,7 @@ describe('Gemini Task hydration and multi-message replies', () => {
       if (reason === 'not-confirmed') throw new OpError('mode-unavailable', 'not confirmed');
       return ready({ ensureMode: 'chat' }, task, tools);
     };
-    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    const job = await submitAndFinish(t, 'sites', 'gemini', taskInput);
     expect(job.error?.code).toBe('mode-unavailable');
     expect(fake.tasks.filter((t) => t.op === 'conversation.ready')).toHaveLength(
       reason === 'missing' ? 2 : 1,
@@ -353,7 +343,10 @@ describe('Gemini Task hydration and multi-message replies', () => {
     });
     const last = answer('final:assistant', 'Final END-123');
     fake.handlers['turns.read'] = () => (tabId === 7 ? first : last);
-    const job = await submitAndFinish(t, 'ask', 'ask', { ...taskInput, expectMarker: 'END-123' });
+    const job = await submitAndFinish(t, 'sites', 'gemini', {
+      ...taskInput,
+      expectMarker: 'END-123',
+    });
     expect(job.status).toBe('succeeded');
     expect(job.result?.response).toMatchObject({ markdown: last.markdown });
     expect(new Set(fake.tasks.map((t) => t.jobId))).toEqual(new Set([job.jobId]));
@@ -383,16 +376,14 @@ describe('Gemini Task hydration and multi-message replies', () => {
       if (params.assistantTurnKey === userTurnKey) return first;
       throw new OpError('selector-missing');
     };
-    const input = await prepareAsk([
-      '--site',
-      'gemini',
+    const input = await prepareGemini([
       '--mode',
       'task',
       '--expect-marker',
       'END-TEST-A',
       'Original',
     ]);
-    const job = await submitAndFinish(t, 'ask', 'ask', input);
+    const job = await submitAndFinish(t, 'sites', 'gemini', input);
     expect(job.status).toBe('succeeded');
     expect(job.result?.response).toMatchObject({ markdown: last.markdown });
     expect(job.checkpoints.read).toMatchObject({ assistantTurnKey: last.turnKey });
@@ -416,7 +407,7 @@ describe('Gemini Task hydration and multi-message replies', () => {
       if (!(p as { latest?: boolean }).latest || ++latest === 1) return first;
       return answer('final:assistant', 'Finished');
     };
-    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    const job = await submitAndFinish(t, 'sites', 'gemini', taskInput);
     expect(job.status).toBe('succeeded');
     expect(job.checkpoints.read).toMatchObject({ assistantTurnKey: 'final:assistant' });
     expect(job.result?.response).toMatchObject({ markdown: 'Finished' });
@@ -434,7 +425,7 @@ describe('Gemini Task hydration and multi-message replies', () => {
     fake.handlers['turns.waitReply'] = () => {
       throw pageTimeout();
     };
-    const job = await submitAndFinish(t, 'ask', 'ask', { ...taskInput, conversationId });
+    const job = await submitAndFinish(t, 'sites', 'gemini', { ...taskInput, conversationId });
     expect(job.error?.code).toBe('timeout');
     expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
     expect(fake.tasks.some((t) => t.op === 'turns.read')).toBe(false);
@@ -457,7 +448,7 @@ describe('Gemini Task hydration and multi-message replies', () => {
       if (latest === 3) return answer('last:assistant', 'Working');
       return answer('last:assistant', 'Finished');
     };
-    const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+    const job = await submitAndFinish(t, 'sites', 'gemini', taskInput);
     expect(job.status).toBe('succeeded');
     expect(job.result?.response).toMatchObject({ markdown: 'Finished' });
     expect(job.checkpoints.read).toMatchObject({ assistantTurnKey: 'last:assistant' });
@@ -489,7 +480,7 @@ describe('Gemini Task hydration and multi-message replies', () => {
         if (reason === 'first-only') return first;
         return answer('old:assistant', 'Old');
       };
-      const job = await submitAndFinish(t, 'ask', 'ask', taskInput);
+      const job = await submitAndFinish(t, 'sites', 'gemini', taskInput);
       expect(job.status).not.toBe('succeeded');
       expect(job.checkpoints.read).toBeUndefined();
       expect(fake.tasks.filter((t) => t.op === 'composer.send')).toHaveLength(1);
